@@ -20,6 +20,10 @@ import os
 
 from analyzers.stl_analyzer import analyze_stl
 from analyzers.dxf_analyzer import analyze_dxf
+from analyzers.geometry_ingest import (
+    ingest, load_mesh, write_temp_stl, detect_format,
+    UnsupportedFormat, SUPPORTED_2D, SUPPORTED_3D,
+)
 from analyzers.cnc_analyzer import analyze_cnc
 from analyzers.nesting import analyze_nesting, get_build_volumes
 from pricing.engine import calculate_price
@@ -33,7 +37,7 @@ from pricing.finish_rates import (
 
 app = FastAPI(
     title="Shapelid Geometry Kernel",
-    version="4.0.0",
+    version="4.1.0",
     description="Faz-5: CNC feature recognition + STEP/IGES + all 11 technologies"
 )
 
@@ -49,14 +53,16 @@ CNC_TECHNOLOGIES = {"cnc_turning", "cnc_milling", "edm"}
 # All supported file formats
 SUPPORTED_FORMATS_3D = {".stl", ".obj", ".step", ".stp", ".iges", ".igs"}
 CNC_FORMATS = {".stl", ".obj", ".step", ".stp", ".iges", ".igs"}
+SHEET_TECHNOLOGIES = {"laser", "laser_cutting", "bending"}
 
 
 @app.get("/health")
 def health():
     return {
         "status": "ok",
-        "version": "4.0.0",
+        "version": "4.1.0",
         "phase": "faz-5",
+        "geometry_formats": sorted(SUPPORTED_2D | SUPPORTED_3D),
         "exchange_rate": get_rate_info(),
     }
 
@@ -99,22 +105,21 @@ async def analyze(
             tolerance, finish, material_price_usd_per_kg, auto_repair
         )
 
-    if ext not in [".stl", ".dxf"]:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Desteklenmeyen format: {ext}. /analyze STL ve DXF kabul eder. CNC için /analyze-cnc kullanın."
-        )
-
-    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
-        content = await file.read()
-        tmp.write(content)
-        tmp_path = tmp.name
+    content = await file.read()
 
     try:
-        if ext == ".stl":
-            geometry = analyze_stl(tmp_path, auto_repair=auto_repair)
-        else:
-            geometry = analyze_dxf(tmp_path)
+        fmt, kind, _scale = detect_format(file.filename, content)
+    except UnsupportedFormat as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    if technology in SHEET_TECHNOLOGIES and kind != "sheet":
+        raise HTTPException(status_code=400, detail=f"{technology} DXF bekler (2D sac geometrisi).")
+    if technology not in SHEET_TECHNOLOGIES and kind == "sheet":
+        raise HTTPException(status_code=400, detail=f"{technology} DXF kabul etmez; 3D model (STEP/IGES/STL) gerekir.")
+
+    tmp_path = None
+    try:
+        geometry = ingest(file.filename, content, auto_repair=auto_repair)
 
         params = {
             "technology": technology, "material": material, "quantity": quantity,
@@ -154,7 +159,11 @@ async def analyze(
         }
 
     finally:
-        os.unlink(tmp_path)
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 # ─────────────────────────────────────────────
@@ -205,12 +214,11 @@ async def features_only(
             detail=f"Desteklenmeyen format: {ext}. Kabul edilenler: {', '.join(CNC_FORMATS)}"
         )
 
-    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
-        content = await file.read()
-        tmp.write(content)
-        tmp_path = tmp.name
-
+    content = await file.read()
+    tmp_path = None
     try:
+        mesh, _fmt, _info = load_mesh(file.filename, content, auto_repair=auto_repair)
+        tmp_path = write_temp_stl(mesh)
         features = analyze_cnc(tmp_path, technology=technology, auto_repair=auto_repair)
         return {
             "file": file.filename,
@@ -219,7 +227,11 @@ async def features_only(
             "features": features,
         }
     finally:
-        os.unlink(tmp_path)
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 async def _analyze_cnc_impl(
@@ -244,13 +256,12 @@ async def _analyze_cnc_impl(
     # STEP/IGES için şu an mesh gerekiyor (OCCT client-side yapıldığı için
     # kernel'a STL/OBJ gelmesi beklenir, ama STEP/IGES de kabul edilir —
     # trimesh STEP'i mesh olarak yükleyebilir)
-    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
-        content = await file.read()
-        tmp.write(content)
-        tmp_path = tmp.name
-
+    content = await file.read()
+    tmp_path = None
     try:
-        # CNC feature recognition
+        # STEP/IGES trimesh ile okunamaz: once mesh'e cevir, sonra feature recognition
+        mesh, _fmt, info = load_mesh(file.filename, content, auto_repair=auto_repair)
+        tmp_path = write_temp_stl(mesh)
         geometry = analyze_cnc(tmp_path, technology=technology, auto_repair=auto_repair)
 
         # CNC pricing
@@ -294,7 +305,11 @@ async def _analyze_cnc_impl(
         }
 
     finally:
-        os.unlink(tmp_path)
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 # ─────────────────────────────────────────────

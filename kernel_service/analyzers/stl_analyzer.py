@@ -15,13 +15,20 @@ import numpy as np
 
 
 def analyze_stl(file_path: str, auto_repair: bool = False) -> dict:
+    """Geriye donuk uyumlu giris: dosyadan mesh yukleyip analyze_mesh'e devreder."""
     mesh = trimesh.load(file_path, force="mesh")
-
     if not isinstance(mesh, trimesh.Trimesh):
-        raise ValueError("STL dosyası geçerli bir üçgen ağ içermiyor.")
+        raise ValueError("Dosya geçerli bir üçgen ağ içermiyor.")
+    return analyze_mesh(mesh, auto_repair=auto_repair)
+
+
+def analyze_mesh(mesh, auto_repair: bool = False, volume_mm3=None) -> dict:
+    """Mesh uzerinden metrikler. volume_mm3 verilirse (cok katili STEP) o kullanilir."""
+    if not isinstance(mesh, trimesh.Trimesh):
+        raise ValueError("Geçerli bir üçgen ağ gerekli.")
 
     if len(mesh.faces) == 0:
-        raise ValueError("STL dosyası boş veya geçirsiz.")
+        raise ValueError("Ağ boş veya geçersiz.")
 
     # Orijinal watertight durumu
     was_watertight = bool(mesh.is_watertight)
@@ -56,7 +63,9 @@ def analyze_stl(file_path: str, auto_repair: bool = False) -> dict:
     is_watertight = bool(mesh.is_watertight)
 
     # Temel geometri
-    volume_mm3 = abs(float(mesh.volume)) if mesh.is_volume else abs(float(mesh.convex_hull.volume))
+    if volume_mm3 is None:
+        volume_mm3 = abs(float(mesh.volume)) if mesh.is_volume else abs(float(mesh.convex_hull.volume))
+    volume_mm3 = abs(float(volume_mm3))
     volume_cm3 = round(volume_mm3 / 1000, 4)
     surface_area_mm2 = float(mesh.area)
     surface_area_cm2 = round(surface_area_mm2 / 100, 4)
