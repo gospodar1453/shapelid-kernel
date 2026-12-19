@@ -27,6 +27,7 @@ from analyzers.geometry_ingest import (
 from analyzers.cnc_analyzer import analyze_cnc
 from analyzers.nesting import analyze_nesting, get_build_volumes
 from pricing.engine import calculate_price
+from pricing.pricing_mode import pricing_mode, describe
 from pricing.cnc_pricing import price_cnc
 from pricing.calibration import compute_calibration_factors, apply_calibration, calibration_demo
 from pricing.exchange_rate import get_rate_info, get_pricing_rate, get_usd_try
@@ -37,7 +38,7 @@ from pricing.finish_rates import (
 
 app = FastAPI(
     title="Shapelid Geometry Kernel",
-    version="4.1.0",
+    version="4.2.0",
     description="Faz-5: CNC feature recognition + STEP/IGES + all 11 technologies"
 )
 
@@ -60,7 +61,7 @@ SHEET_TECHNOLOGIES = {"laser", "laser_cutting", "bending"}
 def health():
     return {
         "status": "ok",
-        "version": "4.1.0",
+        "version": "4.2.0",
         "phase": "faz-5",
         "geometry_formats": sorted(SUPPORTED_2D | SUPPORTED_3D),
         "exchange_rate": get_rate_info(),
@@ -87,6 +88,8 @@ async def analyze(
     layer_height            : float          = 0.2,
     infill                  : float          = 0.2,
     material_thickness      : float          = 2.0,
+    country                 : str            = "TR",
+    nesting_efficiency      : float          = 0.7,
     finish                  : str            = "standard",
     color                   : str            = "none",
     resolution              : str            = "standard",
@@ -102,7 +105,7 @@ async def analyze(
     if technology in CNC_TECHNOLOGIES:
         return await _analyze_cnc_impl(
             file, technology, material, quantity,
-            tolerance, finish, material_price_usd_per_kg, auto_repair
+            tolerance, finish, material_price_usd_per_kg, auto_repair, country
         )
 
     content = await file.read()
@@ -125,12 +128,23 @@ async def analyze(
             "technology": technology, "material": material, "quantity": quantity,
             "layer_height": layer_height, "infill": infill,
             "material_thickness": material_thickness,
+            "country": country,
             "finish": finish, "color": color, "resolution": resolution,
             "hardness": hardness, "tolerance": tolerance,
             "certification": certification,
             "material_price_usd_per_kg": material_price_usd_per_kg,
+            "nesting_efficiency": nesting_efficiency,
         }
-        pricing = calculate_price(geometry, params)
+        # CNC teknolojileri kendi feature-based motoruna yonlendirilir
+        if technology in CNC_TECHNOLOGIES:
+            from analyzers.cnc_analyzer import analyze_cnc as _acnc
+            _cnc_geo = _acnc(tmp_path, technology=technology, volume_mm3=geometry.get("volume_mm3"))
+            for _k in ("pocket_area_cm2", "pocket_count", "recessed_ratio", "distinct_normal_axes"):
+                if _k in geometry:
+                    _cnc_geo.setdefault(_k, geometry[_k])
+            pricing = price_cnc(_cnc_geo, params)
+        else:
+            pricing = calculate_price(geometry, params)
 
         rate = get_pricing_rate(technology)
         pricing_rate = rate["pricing_rate"]
@@ -148,6 +162,12 @@ async def analyze(
             },
         }
 
+        if nesting_efficiency:
+            geometry["nesting_efficiency"] = nesting_efficiency
+        _pm = describe(*pricing_mode(kind, technology, geometry, quantity))
+        if _pm.get("mode") == "manual":
+            pricing = None
+            pricing_try = None
         return {
             "file": file.filename, "format": ext,
             "technology": technology, "material": material, "quantity": quantity,
@@ -156,6 +176,9 @@ async def analyze(
                 "hardness": hardness, "tolerance": tolerance, "certification": certification,
             },
             "geometry": geometry, "pricing": pricing, "pricing_try": pricing_try,
+            "pricing_mode": _pm,
+            "pricing_region": (pricing or {}).get("breakdown", {}).get("pricing_region")
+                              or {"country": country, "notice": "Bu fiyat " + country + " koşullarına göre hesaplanmıştır."},
         }
 
     finally:
@@ -174,6 +197,7 @@ async def analyze(
 async def analyze_cnc_endpoint(
     file: UploadFile = File(...),
     technology              : str            = Form("cnc_milling"),
+    country                 : str            = Form("TR"),
     material                : str            = Form("aluminum"),
     quantity                : int            = Form(1),
     tolerance               : str            = Form("standard"),
@@ -192,7 +216,7 @@ async def analyze_cnc_endpoint(
     """
     return await _analyze_cnc_impl(
         file, technology, material, quantity,
-        tolerance, finish, material_price_usd_per_kg, auto_repair
+        tolerance, finish, material_price_usd_per_kg, auto_repair, country
     )
 
 
@@ -200,6 +224,7 @@ async def analyze_cnc_endpoint(
 async def features_only(
     file: UploadFile = File(...),
     technology              : str            = Form("cnc_milling"),
+    country                 : str            = Form("TR"),
     auto_repair             : bool           = Form(False),
 ):
     """
@@ -243,6 +268,7 @@ async def _analyze_cnc_impl(
     finish: str,
     material_price_usd_per_kg: Optional[float],
     auto_repair: bool,
+    country: str = "TR",
 ):
     """CNC analiz + fiyatlandırma ortak implementation."""
     ext = os.path.splitext(file.filename)[1].lower()
@@ -262,7 +288,7 @@ async def _analyze_cnc_impl(
         # STEP/IGES trimesh ile okunamaz: once mesh'e cevir, sonra feature recognition
         mesh, _fmt, info = load_mesh(file.filename, content, auto_repair=auto_repair)
         tmp_path = write_temp_stl(mesh)
-        geometry = analyze_cnc(tmp_path, technology=technology, auto_repair=auto_repair)
+        geometry = analyze_cnc(tmp_path, technology=technology, auto_repair=auto_repair, volume_mm3=(info or {}).get("volume_mm3"))
 
         # CNC pricing
         params = {
@@ -272,6 +298,7 @@ async def _analyze_cnc_impl(
             "tolerance": tolerance,
             "finish": finish,
             "material_price_usd_per_kg": material_price_usd_per_kg,
+            "country": country,
         }
         pricing = price_cnc(geometry, params)
 
@@ -292,6 +319,10 @@ async def _analyze_cnc_impl(
             },
         }
 
+        _pmc = describe(*pricing_mode("3d", technology, geometry, quantity))
+        if _pmc.get("mode") == "manual":
+            pricing = None
+            pricing_try = None
         return {
             "file": file.filename,
             "format": ext,
@@ -299,8 +330,9 @@ async def _analyze_cnc_impl(
             "material": material,
             "quantity": quantity,
             "geometry": geometry,
-            "features_summary": pricing.get("features_summary", {}),
+            "features_summary": (pricing or {}).get("features_summary", {}),
             "pricing": pricing,
+            "pricing_mode": _pmc,
             "pricing_try": pricing_try,
         }
 

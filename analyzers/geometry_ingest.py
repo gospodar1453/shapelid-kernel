@@ -159,6 +159,18 @@ def load_mesh(filename: str, data: bytes, auto_repair: bool = False, unit_scale=
         scale = float(unit_scale)
 
     mesh, volume_mm3, n_parts = _scene_to_mesh(scene, scale)
+    warnings_extra = []
+
+    # Birim sağlaması: STL/OBJ/3MF birim taşımaz, CAD'den metre veya inç çıkabilir.
+    try:
+        _mx = float(max(mesh.extents))
+    except Exception:
+        _mx = 0.0
+    if 0 < _mx < 5.0 and 5.0 <= _mx * 1000.0 <= 6000.0:
+        mesh.apply_scale(1000.0)
+        volume_mm3 = volume_mm3 * 1e9
+        warnings_extra.append({"severity": "WARNING", "code": "UNIT_AUTOSCALED",
+                               "message": "Birim metre olarak algilandi, mm'ye cevrildi (x1000)."})
 
     if len(mesh.faces) == 0:
         raise UnsupportedFormat("Dosyada gecerli ucgen ag yok.")
@@ -179,20 +191,32 @@ def load_mesh(filename: str, data: bytes, auto_repair: bool = False, unit_scale=
         "unit_scale": scale,
         "solid_count": n_parts,
         "volume_mm3": volume_mm3,
+        "warnings": warnings_extra,
     }
     return mesh, fmt, info
 
 
 def write_temp_stl(mesh) -> str:
-    """CNC ozellik analizi gibi yol bekleyen cagrilar icin gecici STL yazar."""
-    fd, path = tempfile.mkstemp(suffix=".stl")
+    """CNC ozellik analizi icin gecici dosya yazar.
+
+    ADI ESKI KALDI, FORMAT GLB. STL/PLY gidis-donusu kose paylasimini bozuyor
+    (155.844 -> 138.435 kose) ve duz yuzeyleri 'keskin kenar' gosterir
+    (538 mm -> 7905 mm). GLB topolojiyi korur. glTF birimi metre oldugu icin
+    mesh yazmadan once mm -> m, okurken analyze_cnc m -> mm cevirir.
+    """
+    fd, path = tempfile.mkstemp(suffix=".glb")
     os.close(fd)
-    mesh.export(path)
+    out = mesh.copy()
+    out.apply_scale(0.001)          # mm -> m (glTF)
+    out.export(path)
     return path
 
 
 def ingest(filename: str, data: bytes, auto_repair: bool = False) -> dict:
     """Ana giris noktasi. engine.py'nin bekledigi geometri dict'ini dondurur."""
+    if str(filename).lower().endswith(".dwg"):
+        raise UnsupportedFormat(
+            "DWG okunamiyor (ODA File Converter gerekir). DXF yukleyin.")
     fmt, kind, scale = detect_format(filename, data)
 
     # -- 2D sac --
@@ -217,6 +241,9 @@ def ingest(filename: str, data: bytes, auto_repair: bool = False) -> dict:
     geometry["source_format"] = fmt
     geometry["format_family"] = info["format_family"]
     geometry["solid_count"] = info["solid_count"]
+    # load_mesh uyarilari (birim, cok katili) geometri bloguna tasinir
+    for _w in (info.get("warnings") or []):
+        geometry.setdefault("warnings", []).append(_w)
 
     _ext = float(max(mesh.extents)) if mesh.extents is not None else 0.0
     if _ext and (_ext < 1.0 or _ext > 6000.0):

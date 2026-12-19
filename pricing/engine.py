@@ -1,3 +1,4 @@
+import math
 """
 Fiyat Hesaplama Motoru — Faz-2
 Desteklenen teknolojiler: FDM, SLA, SLS, MJF, DMLS, Laser Cutting, Bending
@@ -16,7 +17,7 @@ Fiyat kaynağı önceliği:
 """
 
 from .material_rates import MATERIAL_RATES
-from .machine_rates import MACHINE_RATES
+from .machine_rates import MACHINE_RATES, get_country_profile
 from .finish_rates import (
     apply_options,
     resolve_resolution,
@@ -130,7 +131,11 @@ def _price_3d(geometry, params, technology, material, quantity, material_price_k
     layer_count = dims["z_mm"] / layer_height
 
     if technology == "fdm":
-        time_per_layer_min = 0.5 + (effective_volume / layer_count) * 0.1
+        # XY alani gozardi ediliyordu: buyuk duz katmanlar cevre taramasi
+        # nedeniyle yavastir. Katman cevresi / 3600 mm-dk terimi eklendi.
+        _xy = math.sqrt(max(dims["x_mm"], 1e-6) * max(dims["y_mm"], 1e-6))
+        _perim_min = (4.0 * _xy) / 3600.0
+        time_per_layer_min = 0.5 + (effective_volume / layer_count) * 0.1 + _perim_min
         time_per_layer_min *= (1 + complexity_score / 200)
     elif technology == "sla":
         time_per_layer_min = 0.08
@@ -145,8 +150,15 @@ def _price_3d(geometry, params, technology, material, quantity, material_price_k
         time_per_layer_min = 0.3
 
     print_time_min = layer_count * time_per_layer_min
-    machine_cost   = (print_time_min / 60) * machine["hourly_rate"]
-    setup_cost     = machine["setup_cost"]
+    _cf3 = float(get_country_profile(str(params.get("country", "TR") or "TR")).get("rate_factor", 1.0))
+    machine_cost   = (print_time_min / 60) * machine["hourly_rate"] * _cf3
+    # Toz yatagi: maliyet basina degil YAPIM basina olusur. Doluluk dusukse
+    # ayni yapim maliyeti daha az parcaya bolunur.
+    if technology in ("sls", "mjf", "dmls"):
+        _eff = float(params.get("nesting_efficiency") or geometry.get("nesting_efficiency") or 0.7)
+        machine_cost *= min(max(0.7 / max(_eff, 0.15), 0.8), 3.0)
+    # Setup is basina; adet basina degil
+    setup_cost     = machine["setup_cost"] / max(quantity, 1)
 
     # ── Post-process ──
     post_process_cost = 0
@@ -163,7 +175,21 @@ def _price_3d(geometry, params, technology, material, quantity, material_price_k
     if not is_watertight:
         risk_premium = 2.0
 
-    unit_cost_raw        = material_cost + machine_cost + setup_cost + post_process_cost + risk_premium
+    # ── Isciigi (el emegi: destek sokme, yikama, toz bosaltma, zimpara) ──
+    LABOR_RATE_USD_H = 25.0
+    if technology == "fdm":
+        labor_min = 3.0 + support_area_cm2 * 0.15
+    elif technology == "sla":
+        labor_min = 5.0 + support_area_cm2 * 0.35 + surface_area_cm2 * 0.02
+    elif technology in ("sls", "mjf"):
+        labor_min = 4.0 + surface_area_cm2 * 0.08
+    elif technology == "dmls":
+        labor_min = 20.0 + support_area_cm2 * 0.8
+    else:
+        labor_min = 5.0
+    labor_cost = (labor_min / 60.0) * LABOR_RATE_USD_H * _cf3
+
+    unit_cost_raw        = material_cost + machine_cost + setup_cost + post_process_cost + risk_premium + labor_cost
     discount             = _quantity_discount(quantity)
     unit_cost_discounted = unit_cost_raw * (1 - discount)
     unit_price           = unit_cost_discounted / (1 - PLATFORM_MARGIN)
@@ -182,6 +208,8 @@ def _price_3d(geometry, params, technology, material, quantity, material_price_k
             "setup_cost"        : round(setup_cost, 4),
             "post_process_cost" : round(post_process_cost, 4),
             "risk_premium"      : round(risk_premium, 4),
+            "labor_cost"        : round(labor_cost, 4),
+            "labor_min"         : round(labor_min, 2),
             "effective_volume_cm3": round(effective_volume, 4),
             "support_volume_cm3": round(support_volume, 4),
             "print_time_min"    : round(print_time_min, 2),
@@ -221,19 +249,31 @@ def _price_2d(geometry, params, technology, material, quantity, material_price_k
         cut_time_min     = cut_length_m / cut_speed_m_min
         pierce_time_min  = hole_count * (0.05 + thickness_mm * 0.01)
         machine_time_min = cut_time_min + pierce_time_min
-        machine_cost     = (machine_time_min / 60) * machine["hourly_rate"]
+        _cf2 = float(get_country_profile(str(params.get("country", "TR") or "TR")).get("rate_factor", 1.0))
+        machine_cost     = (machine_time_min / 60) * machine["hourly_rate"] * _cf2
     elif technology == "bending":
         bend_time_min    = max(bend_count * (1.5 + thickness_mm * 0.3), 5)
         machine_time_min = bend_time_min
-        machine_cost     = (bend_time_min / 60) * MACHINE_RATES["bending"]["hourly_rate"]
+        machine_cost     = (bend_time_min / 60) * MACHINE_RATES["bending"]["hourly_rate"] * _cf2
     else:
         machine_cost = 0
 
-    setup_cost  = machine["setup_cost"] if technology == "laser" else MACHINE_RATES["bending"]["setup_cost"]
+    _setup_base = machine["setup_cost"] if technology == "laser" else MACHINE_RATES["bending"]["setup_cost"]
+    setup_cost  = _setup_base / max(quantity, 1)
     waste_factor = max(0, 0.3 - nesting_eff) * 0.5
     waste_cost  = material_cost * waste_factor
 
-    unit_cost_raw        = material_cost + machine_cost + setup_cost + waste_cost
+    # ── Isciigi: CAM/nesting programlama (is basina) + capak alma (parca basi) ──
+    LABOR_RATE_USD_H = 25.0
+    if technology == "laser":
+        prog_min   = 15.0
+        deburr_min = 2.0 + 0.4 * hole_count
+    else:
+        prog_min   = 0.0
+        deburr_min = 1.0 + 0.5 * bend_count
+    labor_cost = ((prog_min / max(quantity, 1)) + deburr_min) / 60.0 * LABOR_RATE_USD_H * _cf2
+
+    unit_cost_raw        = material_cost + machine_cost + setup_cost + waste_cost + labor_cost
     discount             = _quantity_discount(quantity)
     unit_cost_discounted = unit_cost_raw * (1 - discount)
     unit_price           = unit_cost_discounted / (1 - PLATFORM_MARGIN)
@@ -251,6 +291,7 @@ def _price_2d(geometry, params, technology, material, quantity, material_price_k
             "machine_cost"      : round(machine_cost, 4),
             "setup_cost"        : round(setup_cost, 4),
             "waste_cost"        : round(waste_cost, 4),
+            "labor_cost"        : round(labor_cost, 4),
             "weight_kg"         : round(weight_kg, 4),
             "cut_time_min"      : round(machine_time_min, 2),
             "thickness_mm"      : thickness_mm,

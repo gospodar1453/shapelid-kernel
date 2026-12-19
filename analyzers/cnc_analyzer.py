@@ -28,13 +28,73 @@ from collections import defaultdict
 import math
 
 
-def analyze_cnc(file_path: str, technology: str = "cnc_milling", auto_repair: bool = False) -> dict:
+
+def _detect_recessed(mesh) -> dict:
+    """Cep/oyuk tanima: convex hull duzlemlerine gore 1mm+ iceride kalan yuzey.
+    Egri yuzey aramaz; 'disaridan tek pasoda erisilemeyen' alani bulur."""
+    try:
+        c = mesh.triangles_center
+        a = mesh.area_faces
+        hull = mesh.convex_hull
+        pn = hull.face_normals
+        pc = hull.triangles_center
+        # her nokta icin hull duzlemlerine isaretli uzaklik; max<0 ise icerde
+        diff = c[:, None, :] - pc[None, :, :]
+        d = (pn[None, :, :] * diff).sum(axis=2)
+        depth_inside = -d.max(axis=1)
+        mask = depth_inside > 1.0
+        if not mask.any():
+            return {"pocket_count": 0, "pocket_area_cm2": 0.0, "recessed_ratio": 0.0}
+        idx = np.where(mask)[0]
+        fa = mesh.face_adjacency
+        both = mask[fa[:, 0]] & mask[fa[:, 1]]
+        import scipy.sparse as _sp, scipy.sparse.csgraph as _csg
+        N = len(mesh.faces)
+        g = _sp.coo_matrix((np.ones(int(both.sum())), (fa[both, 0], fa[both, 1])), shape=(N, N))
+        _, lab = _csg.connected_components(g, directed=False)
+        labs = np.unique(lab[idx])
+        area = float(a[mask].sum())
+        big = [l for l in labs if float(a[lab == l].sum()) > 100.0]
+        return {
+            "pocket_count": int(len(big)),
+            "pocket_area_cm2": round(area / 100.0, 3),
+            "recessed_ratio": round(area / float(mesh.area), 4),
+        }
+    except Exception as e:
+        return {"pocket_count": 0, "pocket_area_cm2": 0.0, "recessed_ratio": 0.0, "pocket_err": str(e)[:60]}
+
+
+def _distinct_normal_axes(mesh) -> int:
+    """Fiksturleme icin kac farkli yonden erisim gerekiyor.
+    Sadece yuzeyin %2'sinden buyuk, eksen hizali duzlem gruplari sayilir."""
+    try:
+        n = mesh.face_normals; a = mesh.area_faces
+        tot = float(a.sum())
+        key = np.round(n, 1)
+        _, inv, idx = np.unique(key, axis=0, return_inverse=True, return_index=True)
+        area_per = np.bincount(inv, weights=a, minlength=len(idx))
+        axes = set()
+        for g in range(len(idx)):
+            if area_per[g] / tot < 0.02:
+                continue
+            v = n[idx[g]]
+            j = int(np.argmax(np.abs(v)))
+            if float(np.abs(v[j])) > 0.95:
+                axes.add(j)
+        return max(1, min(4, len(axes)))
+    except Exception:
+        return 2
+
+
+def analyze_cnc(file_path: str, technology: str = "cnc_milling", auto_repair: bool = False, volume_mm3: float = None) -> dict:
     """
     CNC feature recognition ana fonksiyonu.
     STL/OBJ mesh yükler, geometrik özellikleri tespit eder,
     CNC işleme süresi için gerekli metrikleri hesaplar.
     """
     mesh = trimesh.load(file_path, force="mesh")
+    if str(file_path).lower().endswith((".glb", ".gltf")):
+        mesh.apply_scale(1000.0)    # glTF metre -> mm
 
     if not isinstance(mesh, trimesh.Trimesh):
         raise ValueError("Dosya geçerli bir üçgen ağ içermiyor.")
@@ -52,7 +112,18 @@ def analyze_cnc(file_path: str, technology: str = "cnc_milling", auto_repair: bo
     is_watertight = bool(mesh.is_watertight)
 
     # Temel geometri
-    volume_mm3 = abs(float(mesh.volume)) if mesh.is_volume else abs(float(mesh.convex_hull.volume))
+    if volume_mm3 is not None and float(volume_mm3) > 0:
+        volume_mm3 = float(volume_mm3)
+    else:
+        volume_mm3 = abs(float(mesh.volume)) if mesh.is_volume else 0.0
+        if volume_mm3 <= 0:
+            try:
+                # Convex hull YEDEGI KALDIRILDI: acik yuzeyde parca hacmi yerine
+                # dis zarf fiyatlanirdi (LOCKING COLLAR 3,1 -> 4,3 cm3, +39%).
+                # Hacim bilinmiyorsa 0 birakilir, pricing_mode manual'e duser.
+                volume_mm3 = 0.0
+            except Exception:
+                volume_mm3 = 0.0
     volume_cm3 = round(volume_mm3 / 1000, 4)
     surface_area_mm2 = float(mesh.area)
     surface_area_cm2 = round(surface_area_mm2 / 100, 4)
@@ -109,7 +180,10 @@ def analyze_cnc(file_path: str, technology: str = "cnc_milling", auto_repair: bo
         holes, pockets, slots, dimensions, is_watertight, technology
     )
 
+    _rec = _detect_recessed(mesh)
     features = {
+        **_rec,
+        "distinct_normal_axes": _distinct_normal_axes(mesh),
         "type": "cnc",
         "technology": technology,
         "volume_cm3": volume_cm3,
@@ -539,7 +613,7 @@ def _estimate_pocket_mill_time(area_mm2: float, depth_mm: float, pocket_type: st
 
     # MRR for CNC milling: ~1000-3000 mm³/min (depends on material, tool, etc.)
     # Conservative: 1500 mm³/min for aluminum, 800 for steel
-    mrr = 1200  # mm³/min average
+    mrr = 25000  # mm³/dk ortalama (12mm kesici, %50 stepover)
     if pocket_type == "deep_pocket":
         mrr *= 0.6  # Slower for deep pockets
     elif pocket_type == "slot_pocket":
@@ -628,41 +702,34 @@ def _detect_slots(mesh, curvature_data, face_centers, face_areas, dimensions) ->
 
 def _analyze_edges(mesh, face_normals) -> dict:
     """
-    Kenar analizi: sharp edges, fillets, chamfers.
-    Komşu face normal'leri arasındaki açıya göre sınıflandırma.
+    Kenar analizi. Tessellation'dan BAGIMSIZ: kenar SAYISI yerine kenar UZUNLUGU olcer.
+    276.000 ucgenli bir mil, 500 ucgenli ayni mil ile ayni sonucu vermeli.
     """
-    sharp_count = 0
-    fillet_count = 0
-    chamfer_count = 0
-    smooth_count = 0
-
-    # Get face adjacency (shared edges)
+    sharp_len = fillet_len = chamfer_len = smooth_len = 0.0
     try:
-        adjacency = mesh.face_adjacency  # list of (face_i, face_j) pairs
-        adjacency_angles = mesh.face_adjacency_angles  # angles in radians
-
-        for angle in adjacency_angles:
-            angle_deg = math.degrees(float(angle))
-            if angle_deg < 5:
-                smooth_count += 1  # Tangent — smooth surface
-            elif angle_deg < 15:
-                fillet_count += 1  # Small angle → fillet
-            elif angle_deg < 45:
-                chamfer_count += 1  # Medium angle → chamfer
-            else:
-                sharp_count += 1  # Sharp corner
+        adj_edges = mesh.face_adjacency_edges          # (n,2) vertex idx
+        ang = np.degrees(np.asarray(mesh.face_adjacency_angles))
+        v = mesh.vertices
+        ln = np.linalg.norm(v[adj_edges[:, 0]] - v[adj_edges[:, 1]], axis=1)
+        sharp_len   = float(ln[ang >= 45].sum())
+        chamfer_len = float(ln[(ang >= 15) & (ang < 45)].sum())
+        fillet_len  = float(ln[(ang >= 5) & (ang < 15)].sum())
+        smooth_len  = float(ln[ang < 5].sum())
     except Exception:
         pass
 
-    total_edges = sharp_count + fillet_count + chamfer_count + smooth_count
-
+    total_len = sharp_len + chamfer_len + fillet_len + smooth_len
+    # Geriye uyumluluk: "sayi" alanlari artik mm cinsinden uzunluktan turetilir (10 mm = 1 birim)
+    sharp_count = int(round(sharp_len / 10.0))
     return {
         "sharp_edges": sharp_count,
-        "fillets": fillet_count,
-        "chamfers": chamfer_count,
-        "smooth_edges": smooth_count,
-        "total_edges": total_edges,
-        "edge_density": round(total_edges / max(len(mesh.faces), 1) * 3, 4),
+        "fillets": int(round(fillet_len / 10.0)),
+        "chamfers": int(round(chamfer_len / 10.0)),
+        "smooth_edges": int(round(smooth_len / 10.0)),
+        "total_edges": int(round(total_len / 10.0)),
+        "sharp_edge_length_mm": round(sharp_len, 1),
+        "chamfer_edge_length_mm": round(chamfer_len, 1),
+        "edge_density": round(sharp_len / max(float(mesh.area), 1.0), 4),
     }
 
 
@@ -755,8 +822,8 @@ def _cnc_complexity_score(holes, pockets, slots, edges, planar_faces, dimensions
     score = min(score, 60)
 
     # Edge complexity
-    edge_density = edges.get("edge_density", 0)
-    score += int(edge_density * 20)
+    edge_density = edges.get("edge_density", 0)      # mm kenar / mm2 yuzey
+    score += int(min(edge_density * 400, 25))
     score = min(score, 80)
 
     # Size complexity (large parts are harder to machine precisely)
@@ -768,10 +835,10 @@ def _cnc_complexity_score(holes, pockets, slots, edges, planar_faces, dimensions
     score = min(score, 90)
 
     # Sharp edges add complexity (need more tool changes)
-    sharp = edges.get("sharp_edges", 0)
-    if sharp > 50:
+    sharp = edges.get("sharp_edges", 0)               # artik 10 mm'lik birim
+    if sharp > 60:
         score += 10
-    elif sharp > 20:
+    elif sharp > 25:
         score += 5
     score = min(score, 100)
 
@@ -801,6 +868,24 @@ def _estimate_cnc_time(holes, pockets, slots, edges, planar_faces,
     breakdown["setup_min"] = setup_time
     total += setup_time
 
+    # 1b. KABA ISLEME (bulk roughing) — stoktan parca hacmine inme
+    if technology != "cnc_turning":
+        try:
+            b = mesh.bounds
+            bbox_mm3 = float((b[1][0]-b[0][0]) * (b[1][1]-b[0][1]) * (b[1][2]-b[0][2]))
+        except Exception:
+            bbox_mm3 = 0.0
+        stock_mm3   = bbox_mm3 * 1.10
+        removed_mm3 = max(stock_mm3 - float(volume_mm3 or 0.0), 0.0)
+        pocket_vol  = sum(float(pp.get("area_mm2",0))*float(pp.get("depth_mm",0)) for pp in pockets)
+        slot_vol    = sum(float(ss.get("area_mm2",0))*float(ss.get("depth_mm",0)) for ss in slots)
+        bulk_removed = max(removed_mm3 - pocket_vol - slot_vol, 0.0)
+        ROUGH_MRR = 50000.0   # mm3/dk, 3-eksen VMC aluminyum 12-16mm kesici
+        roughing_time = bulk_removed / ROUGH_MRR
+        breakdown["bulk_removed_cm3"] = round(bulk_removed/1000, 2)
+        breakdown["roughing_min"] = round(roughing_time, 2)
+        total += roughing_time
+
     # 2. Hole drilling time
     hole_time = sum(h["est_drill_time_min"] for h in holes)
     breakdown["hole_drilling_min"] = round(hole_time, 2)
@@ -811,15 +896,23 @@ def _estimate_cnc_time(holes, pockets, slots, edges, planar_faces,
     breakdown["pocket_milling_min"] = round(pocket_time, 2)
     total += pocket_time
 
+    # 3b. Cep/oyuk isleme (duvar + taban tarama)
+    _pock_area = float(features.get("pocket_area_cm2", 0) or 0) if False else 0.0
     # 4. Slot milling time
     slot_time = sum(s["est_mill_time_min"] for s in slots)
     breakdown["slot_milling_min"] = round(slot_time, 2)
     total += slot_time
 
+    # 4b. Cep/oyuk isleme (duvar + taban tarama)
+    _rec = _detect_recessed(mesh)
+    _pock_min = float(_rec.get("pocket_area_cm2", 0) or 0) * 0.0333
+    breakdown["pocket_milling_recessed"] = round(_pock_min, 2)
+    total += _pock_min
+
     # 5. Facing time (largest planar face)
     if planar_faces:
         largest_face_area = planar_faces[0]["area_mm2"]
-        facing_time = largest_face_area / 5000  # ~5000mm²/min facing rate
+        facing_time = (largest_face_area / 5000) * 2  # 2 yuz (ust+alt)
     else:
         facing_time = 2.0  # Minimum facing
     breakdown["facing_min"] = round(facing_time, 2)
@@ -829,14 +922,18 @@ def _estimate_cnc_time(holes, pockets, slots, edges, planar_faces,
     edge_count = edges.get("total_edges", 0)
     # Contour milling: ~0.18s per edge (most edges are interior mesh edges, not machined contours)
     # Only sharp edges need actual machining — use a much smaller multiplier
-    sharp_edges = edges.get("sharp_edges", 0)
-    contour_time = sharp_edges * 0.005 + edge_count * 0.001  # 0.3s per sharp, 0.06s per total edge
+    try:
+        _b = mesh.bounds
+        _per = 2.0 * ((_b[1][0]-_b[0][0]) + (_b[1][1]-_b[0][1]))
+    except Exception:
+        _per = 0.0
+    contour_time = _per / 800.0   # ~800 mm/dk kontur ilerlemesi (mesh yogunlugundan BAGIMSIZ)
     breakdown["contour_milling_min"] = round(contour_time, 2)
     total += contour_time
 
     # 7. Finishing time (surface finish)
     surface_area = float(mesh.area)
-    finishing_time = surface_area / 3000  # ~3000mm²/min finish pass
+    finishing_time = surface_area / 15000  # ~3000mm²/min finish pass
     breakdown["finishing_min"] = round(finishing_time, 2)
     total += finishing_time
 
@@ -845,7 +942,7 @@ def _estimate_cnc_time(holes, pockets, slots, edges, planar_faces,
         turning_data = _analyze_turning(mesh, mesh.face_normals, mesh.area_faces, dimensions)
         turning_time = turning_data["total_turning_time_min"]
         breakdown["turning_operations_min"] = turning_time
-        total = max(total, turning_time + setup_time)
+        total = setup_time + turning_time   # tornalamada frezeleme terimleri gecersiz
 
     elif technology == "edm":
         # EDM is slower — wire cutting speed ~2-5mm²/min

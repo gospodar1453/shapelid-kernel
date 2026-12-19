@@ -13,10 +13,34 @@ Giriş: CNC analyzer çıktısı (features dict) + params (material, quantity, e
 Çıkış: Fiyat dökümü (USD bazlı)
 """
 
-from .machine_rates import MACHINE_RATES
+import math
+from .machine_rates import MACHINE_RATES, get_country_profile
 from .material_rates import MATERIAL_RATES
 
 PLATFORM_MARGIN = 0.28
+
+# Adet carpani: Xometry TR LOCKING COLLAR olcumunden turetilen goreli egri
+# f(q) = fiyat(q)/fiyat(1). 50 adet ustu us yasasi ile uzatilir.
+QUANTITY_CURVE = [(1, 1.0000), (5, 0.5115), (10, 0.3333), (25, 0.1631), (50, 0.1145)]
+QTY_TAIL_B = 0.540
+
+
+def _quantity_factor(quantity: int, technology: str = "cnc_milling") -> float:
+    q = max(1, int(quantity))
+    pts = QUANTITY_CURVE
+    if q <= pts[0][0]:
+        return pts[0][1]
+    if q >= pts[-1][0]:
+        return pts[-1][1] * (q / pts[-1][0]) ** (-QTY_TAIL_B)
+    for (q0, f0), (q1, f1) in zip(pts, pts[1:]):
+        if q0 <= q <= q1:
+            t = (math.log(q) - math.log(q0)) / (math.log(q1) - math.log(q0))
+            f = math.exp(math.log(f0) + t * (math.log(f1) - math.log(f0)))
+            # Setup payi surecin sabit maliyetine gore degisir: torna en yassi,
+            # EDM en dik (tel hazirligi + is parca baglama agir).
+            k = {"cnc_turning": 0.82, "edm": 1.12}.get(technology, 1.0)
+            return f ** k
+    return 1.0
 
 # CNC material rates (from material_rates.py or override)
 CNC_MATERIAL_RATES = {
@@ -43,6 +67,19 @@ TOOLING_COSTS = {
 }
 
 
+# Wright ogrenme egrisi: her iki katlamada el emegi suresi bu orana iner.
+# 0.85 CNC/imalat sektorunde standart kabul edilen deger.
+LEARNING_RATE = 0.85
+CAM_RATE_USD_H   = 45.0   # CAM programlama (muhendis, makine degil)
+LABOR_RATE_USD_H = 25.0   # operator el isi (deburring, kontrol)
+
+
+def _turning_profile_steps(geometry: dict) -> int:
+    """Torna profilindeki cap basamagi sayisi (mm tabanli, tessellation'dan bagimsiz)."""
+    t = geometry.get("turning") or {}
+    return int(t.get("step_count", t.get("diameter_steps", 4)) or 4)
+
+
 def price_cnc(geometry: dict, params: dict) -> dict:
     """
     CNC fiyatlandırma ana fonksiyonu.
@@ -66,24 +103,116 @@ def price_cnc(geometry: dict, params: dict) -> dict:
     # ── 1. Material Cost ──
     # Raw stock volume = bounding box + machining allowance
     bbox_vol_cm3 = geometry.get("bounding_box_volume_cm3", 0)
-    stock_allowance = 1.1  # 10% extra for stock material
-    stock_volume_cm3 = bbox_vol_cm3 * stock_allowance
+    # buy-to-fly: stok, parcanin doluluk oranindan turetilir (bbox x 1.1 yerine)
+    _part_vol = float(geometry.get("volume_cm3", 0) or 0)
+    _fill = (_part_vol / bbox_vol_cm3) if bbox_vol_cm3 > 0 else 0.5
+    _raw = 1.0 / max(_fill, 0.08)
+    if technology in ("cnc_turning", "swiss"):
+        buy_to_fly = min(max(_raw, 1.1), 2.5)   # cubuk stok, neredeyse net
+    else:
+        buy_to_fly = min(max(_raw, 1.3), 8.0)   # plaka/blok
+    # Stok HICBIR ZAMAN zarfin altinda olamaz: 165 mm'lik parca 1107 cm3
+    # kulceden cikmaz. Onceki 4.0 tavani buyuk parcalarda malzemeyi eksik
+    # alyordu (BASE 1107 vs gercek 1909 cm3).
+    if _part_vol > 0:
+        stock_volume_cm3 = max(_part_vol * buy_to_fly, bbox_vol_cm3 * 1.05)
+    else:
+        stock_volume_cm3 = bbox_vol_cm3 * 1.1
     stock_weight_kg = (stock_volume_cm3 * mat["density_g_cm3"]) / 1000
     material_cost = stock_weight_kg * mat["price_per_kg"]
 
     # ── 2. Machine Cost ──
+    # Boyut sinifi: buyuk parca daha buyuk tezgah ister (yuksek saat ucreti)
+    # ve fikstur hazirligi uzar. Eksen sayisi mesh'te guvenilmez, BOYUT guvenilir.
+    _dims = geometry.get("dimensions_mm") or {}
+    _dv = sorted([float(v) for v in _dims.values()], reverse=True) if _dims else []
+    if technology in ("cnc_turning", "swiss"):
+        # Tornada boyut CAPTIR, uzunluk degil: Ø19x203 mil kucuk tezgahta islenir.
+        _size_b = _dv[1] if len(_dv) > 1 else (_dv[0] if _dv else 0.0)
+    else:
+        _size_b = _dv[0] if _dv else 0.0
+    if _size_b <= 100:
+        _rate_mult, _setup_mult = 1.0, 1.0
+    elif _size_b <= 250:
+        _rate_mult, _setup_mult = 1.25, 1.0 + _size_b / 250.0
+    elif _size_b <= 500:
+        _rate_mult, _setup_mult = 1.50, 1.0 + _size_b / 250.0
+    else:
+        _rate_mult, _setup_mult = 1.80, 2.0
     machine_time_min = geometry.get("estimated_machine_time_min", 30)
-    time_breakdown = geometry.get("machine_time_breakdown", {})
+    # KOPYA: price_cnc girdi geometrisini MUTASYONA UGRAMAMALI. Aksi halde
+    # ayni geometry ile art arda cagrildiginda setup dakikasi katlanir
+    # (BASE q50 -> 1236 dk, fiyat monotonlugu bozuldu).
+    time_breakdown = dict(geometry.get("machine_time_breakdown", {}) or {})
+
+    labor_model = str(params.get("labor_model", "v2")).lower()
+    _base_setup = float(time_breakdown.get("setup_min", 0) or 0)
+    setup_min = _base_setup * _setup_mult
+    # Cok yuzlu buyuk parca tek kurulumda islenmez: 100 mm ustu ve cepli
+    # parcalarda en az 2 kurulum (cevirme/yeniden baglama) zorunlu.
+    _recessed = float(geometry.get("recessed_ratio") or 0)
+    _pockets = int(geometry.get("pocket_count") or 0)
+    if _size_b > 100 and (_recessed > 0.10 or _pockets > 0):
+        _min_setups = 2
+        if _size_b > 250 or _recessed > 0.40:
+            _min_setups = 3
+        setup_min = max(setup_min, _min_setups * _base_setup * _setup_mult)
+    if setup_min != _base_setup:
+        machine_time_min += setup_min - _base_setup
+        time_breakdown["setup_min"] = setup_min
+
+    # v2: setup dakikalari makine suresinden cikarilir (asagida flat setup_cost
+    # olarak ayrica faturalaniyordu -> cift sayim)
+    if labor_model == "v2":
+        machine_time_min = max(machine_time_min - setup_min, 0.0)
 
     # Adjust machine time by material machinability
     machinability = mat.get("machinability", 0.7)
     adjusted_time = machine_time_min / machinability
 
-    machine_hourly = machine["hourly_rate"]
-    machine_cost = (adjusted_time / 60) * machine_hourly
+    _cprof = get_country_profile(str(params.get("country", "TR") or "TR"))
+    _cf = float(_cprof.get("rate_factor", 1.0))
+    machine_hourly = machine["hourly_rate"] * _cf * _rate_mult
+    # Ogrenme egrisi: makine basi parca suresi adet arttikca duser
+    # (coklu fikstur, ardisik isleme, operator aliskanligi)
+    learn = 1.0  # v2: ogrenme etkisi adet carpaninin icinde
+    machine_cost = (adjusted_time / 60) * machine_hourly * learn
 
     # ── 3. Setup Cost ──
-    setup_cost = machine["setup_cost"]
+    # Setup is basina (fikstur + sifirlama), adet basina degil
+    if labor_model == "v2":
+        # Sabit 17$ yerine analizorun kendi setup dakikasindan turet:
+        # setup = (makine bekleme + operator) x setup_min
+        # Setup dakikasi analizorden; eksen sayisi mesh'te guvenilir olmadigi icin
+        # kurulum carpani uygulanmiyor (B-rep gerekli).
+        _setup_min = float(time_breakdown.get("setup_min", 10) or 10)
+        setup_cost = (_setup_min / 60.0) * (machine_hourly + LABOR_RATE_USD_H * _cf)
+    else:
+        setup_cost = machine["setup_cost"]
+
+    # ── 3b. Isçilik: CAM programlama + deburring (v2) ──
+    n_holes   = len(geometry.get("holes", []) or [])
+    n_pockets = len(geometry.get("pockets", []) or [])
+    n_slots   = len(geometry.get("slots", []) or [])
+    cam_cost = 0.0
+    deburr_cost = 0.0
+    cam_min = 0.0
+    deburr_min = 0.0
+    if labor_model == "v2":
+        if technology == "cnc_turning":
+            # Torna: profil programi kisa, delik/cep yok denecek kadar az
+            cam_min = 6.0 + 1.0 * n_holes + 0.5 * n_slots + _turning_profile_steps(geometry) * 0.8
+        elif technology == "edm":
+            # Tel erozyon: kontur + giris deligi + iplik gecirme plani
+            cam_min = 20.0 + 3.0 * n_holes + 5.0 * n_pockets
+        else:
+            cam_min = 15.0 + 1.5 * n_holes + 4.0 * n_pockets + 0.5 * n_slots
+        cam_cost = (cam_min / 60.0) * CAM_RATE_USD_H * _cf
+        # Cok yuzlu parcada cap kenar uzunlugundan (mm) hesaplanir; tessellation'dan bagimsiz
+        edge_mm = geometry.get("edges", {}).get("sharp_edge_length_mm", 0.0) \
+                  + geometry.get("edges", {}).get("chamfer_edge_length_mm", 0.0)
+        deburr_min = 2.0 + 0.6 * n_holes + 1.5 * n_pockets + min(edge_mm / 100.0, 12.0)
+        deburr_cost = (deburr_min / 60.0) * LABOR_RATE_USD_H * _cf * learn
 
     # ── 4. Tooling Cost ──
     tooling_cost = _calculate_tooling_cost(geometry, technology)
@@ -92,17 +221,39 @@ def price_cnc(geometry: dict, params: dict) -> dict:
     post_process_cost = _calculate_post_process(geometry, params)
 
     # ── 6. Risk Premium ──
-    risk_premium = _calculate_risk_premium(geometry, params)
+    # Risk primi is basina bir belirsizlik tamponu, adet basina degil
+    risk_premium = _calculate_risk_premium(geometry, params) / max(quantity, 1)
 
     # ── Total ──
     unit_cost_raw = (
         material_cost + machine_cost + setup_cost +
-        tooling_cost + post_process_cost + risk_premium
+        tooling_cost + post_process_cost + risk_premium +
+        cam_cost + deburr_cost
     )
 
     # Quantity discount
-    discount = _quantity_discount(quantity)
-    unit_cost_discounted = unit_cost_raw * (1 - discount)
+    if labor_model == "v2":
+        qty_factor = _quantity_factor(quantity, technology)
+        # Malzeme adetle %89 ucuzlamaz: hacim indirimi en fazla %10.
+        _mat_factor = max(qty_factor, 0.90)
+        unit_cost_discounted = (material_cost * _mat_factor
+                                + (unit_cost_raw - material_cost) * qty_factor)
+        # Maliyet tabani: malzeme + makine (en iyi ogrenme). Xometry'nin 1000 adet
+        # fiyati bu tabanin altina iniyor; oraya kadar takip etmiyoruz.
+        # Maliyet tabani: her parca fiziksel olarak elleclenir, muayene edilir,
+        # paketlenir. Bu is adetle sifira inmez. Tabanda makine suresi de
+        # en iyi ogrenme (%85^log2 q) ile korunur.
+        HANDLING_MIN = 1.5
+        machine_floor = machine_cost * (0.85 ** math.log(max(quantity, 1), 2))
+        floor_cost = (material_cost + machine_floor
+                      + (HANDLING_MIN / 60.0) * LABOR_RATE_USD_H * _cf)
+        if unit_cost_discounted < floor_cost:
+            unit_cost_discounted = floor_cost
+            floor_applied = True
+    else:
+        discount = _quantity_discount(quantity)
+        unit_cost_discounted = unit_cost_raw * (1 - discount)
+    discount = 0.0 if labor_model == "v2" else discount
     unit_price = unit_cost_discounted / (1 - PLATFORM_MARGIN)
     total_price = unit_price * quantity
 
@@ -123,6 +274,10 @@ def price_cnc(geometry: dict, params: dict) -> dict:
             "material_cost": round(material_cost, 4),
             "machine_cost": round(machine_cost, 4),
             "setup_cost": round(setup_cost, 4),
+            "cam_cost": round(cam_cost, 4),
+            "deburr_cost": round(deburr_cost, 4),
+            "cam_min": round(cam_min, 2),
+            "deburr_min": round(deburr_min, 2),
             "tooling_cost": round(tooling_cost, 4),
             "post_process_cost": round(post_process_cost, 4),
             "risk_premium": round(risk_premium, 4),
@@ -131,7 +286,13 @@ def price_cnc(geometry: dict, params: dict) -> dict:
             "machine_time_min": round(adjusted_time, 2),
             "raw_machine_time_min": round(machine_time_min, 2),
             "machinability_factor": machinability,
-            "platform_margin_pct": round(PLATFORM_MARGIN * 100, 1),
+            "pricing_region": {
+            "country": _cprof["code"], "country_name": _cprof["name"],
+            "currency": _cprof["currency"], "rate_factor": _cf,
+            "confidence": _cprof["confidence"], "basis": _cprof["basis"],
+            "notice": "Bu fiyat " + _cprof["name"] + " üretim koşullarına göre hesaplanmıştır.",
+        },
+        "platform_margin_pct": round(PLATFORM_MARGIN * 100, 1),
         },
         "time_breakdown": time_breakdown,
         "features_summary": _features_summary(geometry),
@@ -176,12 +337,11 @@ def _calculate_post_process(geometry: dict, params: dict) -> float:
     """
     Post-process: deburring, surface finishing, cleaning.
     """
-    cost = 2.0  # Base deburring/cleaning
-
-    # Sharp edges need deburring
-    edges = geometry.get("edges", {})
-    sharp = edges.get("sharp_edges", 0)
-    cost += min(sharp * 0.05, 10)
+    # v2: capak alma artik ayri 'deburr_cost' kaleminde; burada sadece yikama/temizlik
+    cost = 1.0 if params.get("labor_model", "v2") == "v2" else 2.0
+    if params.get("labor_model", "v2") != "v2":
+        edges = geometry.get("edges", {})
+        cost += min(edges.get("sharp_edges", 0) * 0.05, 10)
 
     # Tolerance affects finishing time
     tolerance = params.get("tolerance", "standard")
@@ -227,6 +387,14 @@ def _calculate_risk_premium(geometry: dict, params: dict) -> float:
         premium += 5.0
 
     return round(premium, 4)
+
+
+def _learning_factor(quantity: int) -> float:
+    """Wright egrisi: q adet icin el emegi suresi carpani."""
+    q = max(int(quantity), 1)
+    if q == 1:
+        return 1.0
+    return q ** (math.log(LEARNING_RATE) / math.log(2))
 
 
 def _quantity_discount(quantity: int) -> float:

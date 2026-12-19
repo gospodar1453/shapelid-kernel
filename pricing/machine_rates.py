@@ -99,8 +99,8 @@ MACHINE_RATES = {
     # ── CNC TORNA ────────────────────────────────────────────────────────
     # Türkiye piyasa: 2-3 eksen CNC torna ~500-2.000 TL/saat | ortalama ~900 TL/saat
     "cnc_turning": {
-        "hourly_rate": 19.15,      # ~900 TL/saat → $19.15/saat
-        "hourly_rate_try": 900,
+        "hourly_rate": 37.00,      # TR 2026 kaynak: $31-44/sa torna (Tornelle)
+        "hourly_rate_try": 1895,
         "setup_cost": 12.75,       # ~600 TL (takım kurulum + referans alma)
         "setup_cost_try": 600,
         "name": "CNC Torna (2-3 eksen)",
@@ -110,8 +110,8 @@ MACHINE_RATES = {
     # ── CNC FREZE ────────────────────────────────────────────────────────
     # Türkiye piyasa: 3 eksen VMC ~700-3.000 TL/saat | ortalama ~1.400 TL/saat
     "cnc_milling": {
-        "hourly_rate": 29.80,      # ~1.400 TL/saat → $29.79/saat
-        "hourly_rate_try": 1400,
+        "hourly_rate": 41.00,      # TR 2026 kaynak: $33-50/sa (Tornelle)
+        "hourly_rate_try": 2100,
         "setup_cost": 17.00,       # ~800 TL (fixture + sıfırlama)
         "setup_cost_try": 800,
         "name": "CNC Freze (3 eksen VMC)",
@@ -121,11 +121,39 @@ MACHINE_RATES = {
     # ── EDM ──────────────────────────────────────────────────────────────
     # Tel erozyon — özel, pahalı işlem
     "edm": {
-        "hourly_rate": 35.00,      # ~1.645 TL/saat (tel erozyonu)
-        "hourly_rate_try": 1645,
+        "hourly_rate": 45.00,      # TR 2026 kaynak: tel erozyonu ust bandi
+        "hourly_rate_try": 2305,
         "setup_cost": 25.00,       # ~1.175 TL (tel germe + program)
         "setup_cost_try": 1175,
         "name": "EDM Tel Erozyon",
         "note": "Mitsubishi/Fanuc tel erozyon — Temmuz 2026"
     },
 }
+
+
+# ── Ülke bazlı üretim profilleri ──
+# rate_factor: TR makine/emek saat ücretlerine uygulanan çarpan.
+# confidence: "sourced" = yayınlanmış 2026 aralığından, "estimate" = sektör ortalaması.
+COUNTRY_PROFILES = {
+    "TR": {"name": "Türkiye", "currency": "TRY", "rate_factor": 1.00, "confidence": "sourced",
+           "basis": "2026 TR fason: freze $33-50/sa, torna $31-44/sa (Tornelle USA-Turkey karşılaştırması)"},
+    "US": {"name": "United States", "currency": "USD", "rate_factor": 2.25, "confidence": "sourced",
+           "basis": "2026 US: freze $75-110/sa, torna $70-100/sa"},
+    "CA": {"name": "Canada", "currency": "CAD", "rate_factor": 1.68, "confidence": "sourced",
+           "basis": "cnc-estimator CALIBRATION.md: 95 CAD/sa freze"},
+    "CN": {"name": "China", "currency": "CNY", "rate_factor": 0.85, "confidence": "sourced",
+           "basis": "2026 CN: freze $25-50/sa, torna $20-40/sa"},
+    "TW": {"name": "Taiwan", "currency": "TWD", "rate_factor": 0.95, "confidence": "estimate",
+           "basis": "Asya ortalaması, doğrulanmadı"},
+    "DE": {"name": "Germany", "currency": "EUR", "rate_factor": 2.10, "confidence": "estimate",
+           "basis": "AB orta segment, doğrulanmadı"},
+    "GB": {"name": "United Kingdom", "currency": "GBP", "rate_factor": 2.20, "confidence": "estimate",
+           "basis": "UK orta segment, doğrulanmadı"},
+}
+DEFAULT_COUNTRY = "TR"
+
+
+def get_country_profile(code: str) -> dict:
+    c = (code or DEFAULT_COUNTRY).strip().upper()
+    prof = COUNTRY_PROFILES.get(c) or COUNTRY_PROFILES[DEFAULT_COUNTRY]
+    return {"code": c if c in COUNTRY_PROFILES else DEFAULT_COUNTRY, **prof}
