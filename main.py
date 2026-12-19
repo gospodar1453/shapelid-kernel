@@ -38,7 +38,7 @@ from pricing.finish_rates import (
 
 app = FastAPI(
     title="Shapelid Geometry Kernel",
-    version="4.2.1",
+    version="4.2.2",
     description="Faz-5: CNC feature recognition + STEP/IGES + all 11 technologies"
 )
 
@@ -61,7 +61,7 @@ SHEET_TECHNOLOGIES = {"laser", "laser_cutting", "bending"}
 def health():
     return {
         "status": "ok",
-        "version": "4.2.1",
+        "version": "4.2.2",
         "phase": "faz-5",
         "geometry_formats": sorted(SUPPORTED_2D | SUPPORTED_3D),
         "exchange_rate": get_rate_info(),
@@ -289,6 +289,10 @@ async def _analyze_cnc_impl(
         mesh, _fmt, info = load_mesh(file.filename, content, auto_repair=auto_repair)
         tmp_path = write_temp_stl(mesh)
         geometry = analyze_cnc(tmp_path, technology=technology, auto_repair=auto_repair, volume_mm3=(info or {}).get("volume_mm3"))
+        # analyze_cnc format_family dondurmuyor; kapi bunu gormezse STL+CNC
+        # yanlis sebep (cnc_uncalibrated) veriyordu.
+        geometry["format_family"] = ("mesh" if ext in
+                                     (".stl", ".obj", ".3mf", ".ply", ".glb", ".gltf") else "cad")
 
         # CNC pricing
         params = {
@@ -319,7 +323,7 @@ async def _analyze_cnc_impl(
             },
         }
 
-        _pmc = describe(*pricing_mode("3d", technology, geometry, quantity))
+        _pmc = describe(*pricing_mode(geometry.get("format_family") or "3d", technology, geometry, quantity))
         if _pmc.get("mode") == "manual":
             pricing = None
             pricing_try = None
