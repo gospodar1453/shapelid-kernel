@@ -38,7 +38,7 @@ from pricing.finish_rates import (
 
 app = FastAPI(
     title="Shapelid Geometry Kernel",
-    version="4.2.0",
+    version="4.2.1",
     description="Faz-5: CNC feature recognition + STEP/IGES + all 11 technologies"
 )
 
@@ -61,7 +61,7 @@ SHEET_TECHNOLOGIES = {"laser", "laser_cutting", "bending"}
 def health():
     return {
         "status": "ok",
-        "version": "4.2.0",
+        "version": "4.2.1",
         "phase": "faz-5",
         "geometry_formats": sorted(SUPPORTED_2D | SUPPORTED_3D),
         "exchange_rate": get_rate_info(),

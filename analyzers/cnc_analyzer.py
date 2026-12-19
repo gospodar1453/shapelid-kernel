@@ -33,15 +33,23 @@ def _detect_recessed(mesh) -> dict:
     """Cep/oyuk tanima: convex hull duzlemlerine gore 1mm+ iceride kalan yuzey.
     Egri yuzey aramaz; 'disaridan tek pasoda erisilemeyen' alani bulur."""
     try:
-        c = mesh.triangles_center
         a = mesh.area_faces
         hull = mesh.convex_hull
-        pn = hull.face_normals
-        pc = hull.triangles_center
-        # her nokta icin hull duzlemlerine isaretli uzaklik; max<0 ise icerde
-        diff = c[:, None, :] - pc[None, :, :]
-        d = (pn[None, :, :] * diff).sum(axis=2)
-        depth_inside = -d.max(axis=1)
+        pn = np.asarray(hull.face_normals, dtype=np.float64)
+        pc = np.asarray(hull.triangles_center, dtype=np.float64)
+        # BELLEK SINIRI: (yuz x hull_duzlemi x 3) dizisi tek seferde kurulunca
+        # BASE gibi 155k yuzlu parcalarda GB'larca yer istiyor ve Railway'de
+        # OOM ile 502 veriyordu. En buyuk 96 duzlem + 4000'lik yuz bloklari.
+        if len(pn) > 96:
+            _keep = np.argsort(-np.asarray(hull.area_faces, dtype=np.float64))[:96]
+            pn = pn[_keep]; pc = pc[_keep]
+        c = np.asarray(mesh.triangles_center, dtype=np.float64)
+        depth_inside = np.empty(len(c), dtype=np.float64)
+        _CH = 4000
+        for _s in range(0, len(c), _CH):
+            _blk = c[_s:_s + _CH]
+            _d = (pn[None, :, :] * (_blk[:, None, :] - pc[None, :, :])).sum(axis=2)
+            depth_inside[_s:_s + _CH] = -_d.max(axis=1)
         mask = depth_inside > 1.0
         if not mask.any():
             return {"pocket_count": 0, "pocket_area_cm2": 0.0, "recessed_ratio": 0.0}

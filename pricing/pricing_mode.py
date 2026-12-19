@@ -91,7 +91,7 @@ def pricing_mode(kind, technology, geometry=None, quantity=1):
         return MANUAL, ["no_cost_data"]
     # Mesh dosyalari (STL/OBJ/PLY/GLB/3MF) B-rep tasimaz: tolerans, yuzey
     # kalitesi, delik/cep topolojisi yok. CNC'de bunlar maliyetin parcasi.
-    _fam = str((geometry or {}).get("format_family") or "").lower()
+    _fam = str((geometry or {}).get("format_family") or kind or "").lower()
     # Mesh birimi sessizce x1000 olceklendiyse kullanici onayi olmadan fiyat verilmez.
     if _fam == "mesh":
         _w = (geometry or {}).get("warnings") or []
