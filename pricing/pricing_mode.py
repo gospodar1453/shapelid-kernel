@@ -20,7 +20,7 @@ REASONS = {
     "unit_implausible":      "Dosya birimi belirsiz (metre/inch olabilir), olcek dogrulanmali.",
     "powder_bed_nesting":    "Toz yatagi maliyeti hazne doluluk payina bagli; nesting modeli henuz yok.",
     "unit_unconfirmed":      "Dosya birimi otomatik olceklendi (x1000). Olcu onaylanmadan fiyat uretilmez.",
-    "cnc_uncalibrated":      "CNC sabit maliyet (setup + CAM) yerel tedarikci teklifiyle kalibre edilmedi.",
+    "cnc_uncalibrated":      "CNC fiyati Xometry TR referanslariyla kalibre edildi (3 parca); yerel tedarikci teklifiyle henuz dogrulanmadi.",
     "mesh_cnc_unsupported":  "STL/yuzey dosyasindan CNC fiyati uretilemez: CNC maliyeti tolerans ve yuzey kalitesine baglidir, bu veriler mesh dosyasinda yok. STEP yukleyin.",
     "build_time_heuristic":  "Baski suresi modeli ince/genis parcalarda sapiyor.",
     "bend_setup":            "Bukum programi setup'i bicim bazinda modellenmiyor.",
@@ -100,7 +100,9 @@ def pricing_mode(kind, technology, geometry=None, quantity=1):
     if _fam == "mesh" and tech in ("cnc_milling", "cnc_turning", "edm"):
         return MANUAL, ["mesh_cnc_unsupported"]
     if tech in ("cnc_milling", "cnc_turning", "edm"):
-        return MANUAL, ["cnc_uncalibrated"]
+        # v4.3.0: CNC artik estimate. Kalibrasyon Xometry TR ile yapildi
+        # (COLLAR +28%, HANDLE +14%, BASE -6%); gerekce uyari olarak kalir.
+        return ESTIMATE, ["cnc_uncalibrated"]
     if tech in ("fdm", "sla"):
         return ESTIMATE, ["build_time_heuristic"]
     return MANUAL, ["unknown_technology"]
