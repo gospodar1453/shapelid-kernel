@@ -77,3 +77,10 @@ def reconcile(request: Request, x_shapelid_signature: Optional[str] = Header(def
     if not hmac.compare_digest(expected, signature):
         raise HTTPException(status_code=401, detail="bad signature")
     return store.reconcile()
+
+
+@router.post("/internal/sync")
+async def sync_endpoint(request: Request, x_shapelid_signature: Optional[str] = Header(default=None)):
+    await _verify(request, x_shapelid_signature)
+    from .sync import run_sync
+    return run_sync(store)
