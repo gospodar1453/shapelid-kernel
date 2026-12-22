@@ -8,7 +8,7 @@ from .engine import match, ALGORITHM_VERSION
 from .store import ProjectionStore
 from .catalog import Catalog
 
-_last_sync = {"ts": 0.0}
+_last_sync = {"ts": 0.0, "error": None, "pushed": 0}
 
 
 def maybe_sync(force: bool = False) -> None:
@@ -21,9 +21,11 @@ def maybe_sync(force: bool = False) -> None:
     _last_sync["ts"] = now
     try:
         from .sync import run_sync
-        run_sync(store)
-    except Exception:
-        pass
+        res = run_sync(store)
+        _last_sync["pushed"] = res.get("pushed", 0)
+        _last_sync["error"] = None if res.get("ok") else res.get("reason")
+    except Exception as exc:
+        _last_sync["error"] = str(exc)[:200]
 
 
 router = APIRouter(tags=["matching"])
@@ -103,3 +105,16 @@ async def sync_endpoint(request: Request, x_shapelid_signature: Optional[str] = 
     await _verify(request, x_shapelid_signature)
     from .sync import run_sync
     return run_sync(store)
+
+
+@router.get("/health/matching")
+async def health_matching():
+    """Read-only status: projection size and last sync result. Triggers one lazy sync."""
+    maybe_sync()
+    return {
+        "projection_size": len(store.all()),
+        "pushed_last_sync": _last_sync.get("pushed", 0),
+        "last_sync_ts": _last_sync.get("ts", 0),
+        "last_error": _last_sync.get("error"),
+        "read_token_configured": bool(os.getenv("BASE44_READ_TOKEN")),
+    }
