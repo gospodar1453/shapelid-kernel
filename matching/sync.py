@@ -58,47 +58,54 @@ def fetch_manufacturers(token: str, limit: int = 500) -> List[Dict[str, Any]]:
     return rows
 
 
-def build_projection(rec: Dict[str, Any]) -> Dict[str, Any]:
-    structured = rec.get("capabilities") or []
-    capabilities: List[Dict[str, Any]] = []
-
+def build_projection(rec):
+    """Map a Partner Portal Manufacturer record onto the matcher projection."""
+    mid = rec.get("id")
+    caps = []
+    structured = rec.get("process_capabilities") or rec.get("capabilities") or []
     if structured:
-        capabilities = structured
+        for c in structured:
+            env = c.get("envelope") or {}
+            caps.append({
+                "process_key": c.get("process_key"),
+                "technology_key": c.get("technology_key") or c.get("process_key"),
+                "variants": c.get("variants") or [],
+                "materials": c.get("materials") or [],
+                "envelope": env,
+                "max_part_size_mm": {k: env.get(f"max_{k}_mm") for k in ("x", "y", "z")},
+                "max_part_weight_kg": env.get("max_weight_kg"),
+                "tolerance_mm": c.get("tolerance_mm"),
+                "min_tolerance_mm": c.get("tolerance_mm"),
+                "quantity_min": c.get("quantity_min"),
+                "quantity_max": c.get("quantity_max"),
+                "min_quantity": c.get("quantity_min"),
+                "max_quantity": c.get("quantity_max"),
+                "lead_time_days": c.get("lead_time_days"),
+                "completeness": c.get("completeness"),
+            })
     else:
-        families = [{"family_key": _norm(m), "grades": ["*"]} for m in (rec.get("materials") or []) if _norm(m)]
+        fams = [{"family_key": _norm(m), "grades": ["*"]} for m in (rec.get("materials") or [])]
         for p in (rec.get("processes") or []):
             key = _process_key(p)
-            if not key:
-                continue
-            capabilities.append({
-                "process_key": key,
-                "technology_key": key,
-                "variants": [],
-                "materials": families,
-                "finish_keys": [],
-                "max_part_size": rec.get("max_part_size"),
-                "min_part_size": rec.get("min_part_size"),
-                "max_part_weight_kg": None,
-                "min_tolerance_mm": rec.get("min_tolerance_mm"),
-                "min_quantity": rec.get("min_quantity"),
-                "max_quantity": rec.get("max_quantity"),
-                "accepts_2d_drawing": None,
-                "accepts_custom_notes": None,
-            })
-
+            caps.append({"process_key": key, "technology_key": key, "variants": [], "materials": fams,
+                         "envelope": {}, "max_part_size_mm": {}, "max_part_weight_kg": None,
+                         "tolerance_mm": None, "min_tolerance_mm": None, "quantity_min": None,
+                         "quantity_max": None, "min_quantity": None, "max_quantity": None,
+                         "lead_time_days": None, "completeness": None})
     return {
-        "manufacturer_id": rec.get("id"),
+        "manufacturer_id": mid,
         "revision": _epoch_ms(rec.get("updated_date")),
         "deleted": False,
         "status": "active" if rec.get("status") == "active" else "inactive",
         "country": rec.get("country"),
         "city": rec.get("city"),
-        "capabilities": capabilities,
+        "capabilities": caps,
         "finishes": rec.get("finishes") or [],
         "certifications": rec.get("certifications") or [],
+        "industry_keys": [ _norm(x) for x in (rec.get("industry_expertise") or []) ],
+        "accepts_2d_drawing": rec.get("accepts_2d_drawing"),
         "metrics": {},
     }
-
 
 def run_sync(store) -> Dict[str, Any]:
     token = os.getenv(TOKEN_ENV)
