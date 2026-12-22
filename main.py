@@ -569,3 +569,7 @@ async def calibrate(
 async def calibration_demo_endpoint():
     """Demo: synthetic veri ile kalibrasyon gösterimi."""
     return calibration_demo()
+
+# --- matching engine (v1) ---
+from matching.api import router as matching_router
+app.include_router(matching_router)

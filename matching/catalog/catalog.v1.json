@@ -1,0 +1,16 @@
+{
+  "version": "v1.2026-11-26",
+  "nodes": [
+    {"key": "cnc", "level": "process", "label": "CNC", "parent_key": "machining"},
+    {"key": "machining", "level": "process_type", "label": "Machining"},
+    {"key": "cnc_milling", "level": "technology", "label": "CNC Milling", "parent_key": "cnc"},
+    {"key": "cnc_turning", "level": "technology", "label": "CNC Turning", "parent_key": "cnc"},
+    {"key": "aluminum", "level": "family", "label": "Aluminum", "parent_key": "cnc"},
+    {"key": "stainless_steel", "level": "family", "label": "Stainless Steel", "parent_key": "cnc"},
+    {"key": "alu_6061", "level": "material", "label": "Aluminum 6061", "parent_key": "aluminum", "family_key": "aluminum"},
+    {"key": "alu_7075", "level": "material", "label": "Aluminum 7075", "parent_key": "aluminum", "family_key": "aluminum"},
+    {"key": "ss_304", "level": "material", "label": "Stainless 304", "parent_key": "stainless_steel", "family_key": "stainless_steel"},
+    {"key": "anodize_clear", "level": "finish", "label": "Clear Anodize"},
+    {"key": "bead_blast", "level": "finish", "label": "Bead Blast"}
+  ]
+}
