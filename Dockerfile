@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY main.py .
 COPY analyzers/ analyzers/
 COPY pricing/ pricing/
+COPY matching/ matching/
 
 EXPOSE 8000
 
