@@ -1,5 +1,5 @@
 """FastAPI router. All endpoints are HMAC-signed; the secret is mandatory."""
-import hashlib, hmac, json, os
+import hashlib, hmac, json, os, time
 from fastapi import APIRouter, HTTPException, Request, Header
 from typing import Optional
 
@@ -7,6 +7,24 @@ from .models import MatchRequest, MatchResponse, UpsertPayload
 from .engine import match, ALGORITHM_VERSION
 from .store import ProjectionStore
 from .catalog import Catalog
+
+_last_sync = {"ts": 0.0}
+
+
+def maybe_sync(force: bool = False) -> None:
+    """Populate the projection from the Partner Portal when a read token is configured."""
+    if not os.getenv("BASE44_READ_TOKEN"):
+        return
+    now = time.time()
+    if not force and (now - _last_sync["ts"]) < int(os.getenv("MATCH_SYNC_INTERVAL_SECONDS", "300")):
+        return
+    _last_sync["ts"] = now
+    try:
+        from .sync import run_sync
+        run_sync(store)
+    except Exception:
+        pass
+
 
 router = APIRouter(tags=["matching"])
 store = ProjectionStore()
@@ -47,6 +65,7 @@ def catalog_version():
 @router.post("/match", response_model=MatchResponse)
 async def match_endpoint(request: Request, x_shapelid_signature: Optional[str] = Header(default=None)):
     body = await _verify(request, x_shapelid_signature)
+    maybe_sync()
     req = MatchRequest(**json.loads(body))
     cat = get_catalog()
     if req.catalog_version and req.catalog_version != cat.version:
