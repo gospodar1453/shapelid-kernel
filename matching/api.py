@@ -119,4 +119,15 @@ async def health_matching():
         "last_error": _last_sync.get("error"),
         "last_result": _last_sync.get("result"),
         "read_token_configured": bool(os.getenv("BASE44_READ_TOKEN")),
+        "manufacturers": [
+            {
+                "id": m.get("manufacturer_id"),
+                "status": m.get("status"),
+                "city": m.get("city"),
+                "capabilities": len(m.get("capabilities") or []),
+                "finishes": len(m.get("finishes") or []),
+                "processes": [c.get("process_key") for c in (m.get("capabilities") or [])],
+            }
+            for m in store.all()[:10]
+        ],
     }
