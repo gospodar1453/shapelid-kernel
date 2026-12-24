@@ -7,6 +7,8 @@ from typing import Dict, Any, List, Optional
 
 
 class ProjectionStore:
+    backend = "memory"
+
     def __init__(self):
         self._data: Dict[str, Dict[str, Any]] = {}
 

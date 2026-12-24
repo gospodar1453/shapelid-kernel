@@ -5,7 +5,7 @@ from typing import Optional
 
 from .models import MatchRequest, MatchResponse, UpsertPayload
 from .engine import match, ALGORITHM_VERSION
-from .store import ProjectionStore
+from .pgstore import make_store
 from .catalog import Catalog
 
 _last_sync = {"ts": 0.0, "error": None, "pushed": 0, "result": None}
@@ -30,7 +30,7 @@ def maybe_sync(force: bool = False) -> None:
 
 
 router = APIRouter(tags=["matching"])
-store = ProjectionStore()
+store = make_store()
 catalog: Optional[Catalog] = None
 
 
@@ -119,6 +119,8 @@ async def health_matching():
         "last_error": _last_sync.get("error"),
         "last_result": _last_sync.get("result"),
         "read_token_configured": bool(os.getenv("BASE44_READ_TOKEN")),
+        "backend": getattr(store, "backend", "unknown"),
+        "storage_error": getattr(store, "_storage_error", None),
         "manufacturers": [
             {
                 "id": m.get("manufacturer_id"),
