@@ -1,5 +1,5 @@
 """FastAPI router. All endpoints are HMAC-signed; the secret is mandatory."""
-import hashlib, hmac, json, os, time
+import hashlib, hmac, json, os, time, uuid
 from fastapi import APIRouter, HTTPException, Request, Header
 from typing import Optional
 
@@ -8,6 +8,7 @@ from .engine import match, ALGORITHM_VERSION
 from .pgstore import make_store
 from .catalog import Catalog
 
+BOOT_ID = uuid.uuid4().hex[:8]
 _last_sync = {"ts": 0.0, "error": None, "pushed": 0, "result": None}
 
 
@@ -120,6 +121,7 @@ async def health_matching():
         "last_result": _last_sync.get("result"),
         "read_token_configured": bool(os.getenv("BASE44_READ_TOKEN")),
         "backend": getattr(store, "backend", "unknown"),
+        "boot_id": BOOT_ID,
         "storage_error": getattr(store, "_storage_error", None),
         "manufacturers": [
             {
